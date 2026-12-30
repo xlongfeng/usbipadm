@@ -1,0 +1,14 @@
+[Unit]
+Description=Automatically attach configured USB/IP devices
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/usbipadm.conf
+
+[Service]
+Type=simple
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/usbipadm
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

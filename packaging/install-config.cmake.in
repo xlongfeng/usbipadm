@@ -1,0 +1,5 @@
+set(config "$ENV{DESTDIR}/etc/usbipadm.conf")
+if(NOT EXISTS "${config}" AND NOT IS_SYMLINK "${config}")
+  file(INSTALL DESTINATION "/etc" TYPE FILE
+       FILES "@CMAKE_CURRENT_SOURCE_DIR@/usbipadm.conf")
+endif()
