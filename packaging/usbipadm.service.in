@@ -9,6 +9,8 @@ Type=simple
 ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/usbipadm
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec=300
 
 [Install]
 WantedBy=multi-user.target

@@ -91,7 +91,7 @@ struct CommandResult {
     std::string output;
 };
 
-CommandResult run_usbip(const std::vector<std::string>& args) {
+CommandResult run_usbip(const std::vector<std::string>& args, bool interruptible = true) {
     int outfd[2], errfd[2];
     if (pipe2(outfd, O_CLOEXEC) < 0)
         throw std::runtime_error(std::string("pipe: ") + std::strerror(errno));
@@ -141,7 +141,7 @@ CommandResult run_usbip(const std::vector<std::string>& args) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     std::string failure;
     while (!finished || !out_eof || !err_eof) {
-        if (stopping) { failure = "interrupted"; break; }
+        if (interruptible && stopping) { failure = "interrupted"; break; }
         if (std::chrono::steady_clock::now() >= deadline) { failure = "usbip command timed out"; break; }
         pollfd pfds[] = {{out_eof ? -1 : outfd[0], POLLIN | POLLHUP, 0},
                          {err_eof ? -1 : errfd[0], POLLIN | POLLHUP, 0}};
@@ -229,14 +229,14 @@ std::vector<AvailableDevice> parse_devices(const std::string& output) {
 }
 
 struct ImportedDevice {
-    std::string host, port, busid, product;
+    std::string host, port, busid, product, local_port;
 };
 
 std::vector<ImportedDevice> parse_imported(const std::string& output) {
     if (output.find("Imported USB devices") == std::string::npos)
         throw std::runtime_error("unrecognized usbip port output");
     std::istringstream input(output);
-    std::string line, product;
+    std::string line, product, local_port;
     std::vector<ImportedDevice> devices;
     bool in_port = false, identified = false;
     while (std::getline(input, line)) {
@@ -244,6 +244,13 @@ std::vector<ImportedDevice> parse_imported(const std::string& output) {
         if (text.compare(0, 5, "Port ") == 0) {
             if (in_port && !identified)
                 throw std::runtime_error("cannot identify an attached USB/IP device");
+            auto colon = text.find(':', 5);
+            local_port = colon == std::string::npos ? "" : text.substr(5, colon - 5);
+            if (local_port.empty() || local_port.size() > 3 ||
+                !std::all_of(local_port.begin(), local_port.end(),
+                             [](unsigned char c) { return std::isdigit(c); }) ||
+                std::stoul(local_port) > 255)
+                throw std::runtime_error("invalid local USB/IP port");
             in_port = true;
             identified = false;
             product.clear();
@@ -265,7 +272,7 @@ std::vector<ImportedDevice> parse_imported(const std::string& output) {
             colon == 0 || colon + 1 == slash || slash + 1 == address.size())
             throw std::runtime_error("cannot identify an attached USB/IP device");
         ImportedDevice device{address.substr(0, colon), address.substr(colon + 1, slash - colon - 1),
-                              address.substr(slash + 1), product};
+                              address.substr(slash + 1), product, local_port};
         if (device.host.size() > 2 && device.host.front() == '[' && device.host.back() == ']')
             device.host = device.host.substr(1, device.host.size() - 2);
         if (!std::all_of(device.port.begin(), device.port.end(), [](unsigned char c) { return std::isdigit(c); }) ||
@@ -313,8 +320,12 @@ bool same_host(std::string first, std::string second) {
 }
 
 struct Tracker {
+    struct Owned {
+        std::string product, local_port;
+    };
     std::string remote;
     std::map<std::string, std::string> attached;
+    std::map<std::string, Owned> owned;
     bool initialized = false;
 };
 
@@ -329,6 +340,7 @@ bool scan(const Config& config, Tracker& tracker) {
     if (tracker.remote != config.remote) {
         tracker.remote = config.remote;
         tracker.attached.clear();
+        tracker.owned.clear();
         tracker.initialized = false;
     }
     auto port = run_usbip({"port"});
@@ -336,6 +348,7 @@ bool scan(const Config& config, Tracker& tracker) {
         throw std::runtime_error("usbip port failed with exit status " + std::to_string(port.status));
     auto imported = parse_imported(port.output);
     std::map<std::string, std::string> current;
+    std::map<std::string, std::string> current_ports;
     for (const auto& device : imported) {
         if (std::stoul(device.port) == 3240 && same_host(device.host, config.remote)) {
             auto product = device.product;
@@ -343,6 +356,19 @@ bool scan(const Config& config, Tracker& tracker) {
             if (product.empty() && previous != tracker.attached.end())
                 product = previous->second;
             current[device.busid] = product;
+            current_ports[device.busid] = device.local_port;
+        }
+    }
+    for (auto it = tracker.owned.begin(); it != tracker.owned.end();) {
+        auto found = current_ports.find(it->first);
+        if (found != current_ports.end() &&
+            (it->second.local_port.empty() || it->second.local_port == found->second)) {
+            it->second.local_port = found->second;
+            ++it;
+        } else if (!it->second.local_port.empty()) {
+            it = tracker.owned.erase(it);
+        } else {
+            ++it;
         }
     }
     if (!tracker.initialized) {
@@ -366,7 +392,7 @@ bool scan(const Config& config, Tracker& tracker) {
         const auto& busid = device.busid;
         try {
             if (tracker.attached.count(busid)) continue;
-            auto result = run_usbip({"attach", "--remote=" + config.remote, "--busid=" + busid});
+            auto result = run_usbip({"attach", "--remote=" + config.remote, "--busid=" + busid}, false);
             if (result.status != 0) {
                 success = false;
                 std::cerr << "usbipadm: attach " << busid << " failed with exit status "
@@ -374,6 +400,7 @@ bool scan(const Config& config, Tracker& tracker) {
             } else {
                 log_device("attached", config.remote, busid, device.product);
                 tracker.attached[busid] = device.product;
+                tracker.owned[busid] = {device.product, ""};
             }
         } catch (const std::exception& e) {
             success = false;
@@ -381,6 +408,58 @@ bool scan(const Config& config, Tracker& tracker) {
         }
     }
     return success && !stopping;
+}
+
+bool detach_owned(const Config& config, Tracker& tracker) {
+    if (tracker.owned.empty()) return true;
+    bool success = true;
+    try {
+        std::vector<ImportedDevice> imported;
+        for (unsigned attempt = 0; attempt < 10; ++attempt) {
+            auto port = run_usbip({"port"}, false);
+            if (port.status != 0)
+                throw std::runtime_error("usbip port failed with exit status " + std::to_string(port.status));
+            imported = parse_imported(port.output);
+            bool pending = std::any_of(tracker.owned.begin(), tracker.owned.end(), [&](const auto& owned) {
+                if (!owned.second.local_port.empty()) return false;
+                return std::none_of(imported.begin(), imported.end(), [&](const auto& device) {
+                    return device.busid == owned.first && std::stoul(device.port) == 3240 &&
+                           same_host(device.host, config.remote);
+                });
+            });
+            if (!pending || attempt == 9) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        std::set<std::string> found;
+        for (const auto& device : imported) {
+            auto owned = tracker.owned.find(device.busid);
+            if (owned == tracker.owned.end() || std::stoul(device.port) != 3240 ||
+                !same_host(device.host, config.remote) ||
+                (!owned->second.local_port.empty() && owned->second.local_port != device.local_port))
+                continue;
+            found.insert(device.busid);
+            try {
+                auto result = run_usbip({"detach", "--port=" + device.local_port}, false);
+                if (result.status != 0)
+                    throw std::runtime_error("usbip detach failed with exit status " + std::to_string(result.status));
+                log_device("detached", config.remote, device.busid, owned->second.product);
+            } catch (const std::exception& e) {
+                success = false;
+                std::cerr << "usbipadm: detach " << device.busid << ": " << e.what() << '\n';
+            }
+        }
+        for (const auto& owned : tracker.owned) {
+            if (owned.second.local_port.empty() && !found.count(owned.first)) {
+                success = false;
+                std::cerr << "usbipadm: cannot find attached port for " << config.remote
+                          << '/' << owned.first << " during shutdown\n";
+            }
+        }
+    } catch (const std::exception& e) {
+        success = false;
+        std::cerr << "usbipadm: shutdown cleanup: " << e.what() << '\n';
+    }
+    return success;
 }
 
 }
@@ -413,6 +492,7 @@ int main(int argc, char** argv) {
             for (unsigned i = 0; i < config.interval * 10 && !stopping; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        if (!detach_owned(config, tracker)) return 1;
     } catch (const std::exception& e) {
         if (!stopping) std::cerr << "usbipadm: " << e.what() << '\n';
         return 1;

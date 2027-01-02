@@ -62,10 +62,16 @@ the service is stopped cannot be reported. The routine `usbip` message for an
 empty remote device list is suppressed, while other diagnostics remain visible.
 
 Configuration is read once at startup. Restart the service to apply changes.
-Stopping the service does not detach existing devices; use `usbip port` and
-`usbip detach --port=PORT` to manage them. If a device remains exported and
-the service is running, a manual detach may be followed by reattachment.
-Removing the configuration does not affect a running service or detach devices.
+On a graceful stop, the service detaches devices it attached during that run.
+Devices already attached at startup are left alone. A restart detaches and
+then reattaches managed devices. Cleanup is best-effort: an abrupt kill,
+missing port information, or a failed `usbip detach` may leave devices attached.
+The utility does not expose a persistent attachment identity; external
+detachments and port reuse between scans can make ownership ambiguous.
+Use `usbip port` and `usbip detach --port=PORT` to manage those manually.
+If a device remains exported while the service is running, a manual detach
+may be followed by reattachment. Removing the configuration does not affect
+a running service or detach devices.
 
 `--config FILE` overrides the default path. Each `usbip` invocation has a
 15-second timeout. The client parses the standard

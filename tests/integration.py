@@ -42,10 +42,26 @@ if args[0] == "list":
 elif args[0] == "attach":
     if args[-1] == "--busid=1-2" and (root / "attach_failure").exists():
         sys.exit(1)
+    if (root / "track_attachments").exists():
+        busid = args[-1].split("=", 1)[1]
+        local_port = "01" if busid == "1-2" else "02"
+        if not (root / "defer_port").exists():
+            with (root / "ports").open("a") as out:
+                out.write("Port " + local_port + ": <Port in Use> at Full Speed\\n"
+                          "       vendor : product (1a86:7523)\\n"
+                          "       7-2 -> usbip://127.0.0.1:3240/" + busid + "\\n"
+                          "           -> remote bus/dev 001/002\\n")
+        if (root / "hold_attach").exists():
+            (root / "attached_pending").touch()
+            while not (root / "release_attach").exists():
+                time.sleep(0.02)
 elif args[0] == "port":
     if (root / "port_failure").exists():
         sys.exit(1)
     sys.stdout.write((root / "ports").read_text())
+elif args[0] == "detach":
+    if (root / "detach_failure").exists():
+        sys.exit(1)
 else:
     sys.exit(2)
 """
@@ -352,6 +368,7 @@ class Integration(unittest.TestCase):
 
     def test_daemon_keeps_startup_config(self):
         (self.root / "listing").write_text("")
+        (self.root / "track_attachments").touch()
         process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         try:
@@ -416,6 +433,117 @@ class Integration(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+    def test_shutdown_detaches_only_owned_devices(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "ports").write_text(EMPTY_PORTS + PORT.format(host="127.0.0.1", port=3240, busid="2-1"))
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        log = self.root / "log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=stream)
+            try:
+                self.wait_for(lambda: "usbipadm: attached 127.0.0.1/1-2 product" in log.read_text())
+                process.terminate()
+                self.assertEqual(process.wait(timeout=8), 0)
+                self.assertEqual([c for c in self.calls() if c[0] == "detach"], [["detach", "--port=01"]])
+                self.assertIn("usbipadm: detached 127.0.0.1/1-2 product (1a86:7523)", log.read_text())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_shutdown_during_attach_waits_and_cleans_up(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "hold_attach").touch()
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for(lambda: (self.root / "attached_pending").exists())
+            process.terminate()
+            time.sleep(0.3)
+            self.assertIsNone(process.poll())
+            (self.root / "release_attach").touch()
+            self.assertEqual(process.wait(timeout=8), 0)
+            self.assertEqual([c for c in self.calls() if c[0] == "detach"], [["detach", "--port=01"]])
+        finally:
+            if process.poll() is None:
+                (self.root / "release_attach").touch()
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_shutdown_detach_failure_returns_error(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "detach_failure").touch()
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        log = self.root / "log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=stream)
+            try:
+                self.wait_for(lambda: "usbipadm: attached 127.0.0.1/1-2 product" in log.read_text())
+                process.terminate()
+                self.assertNotEqual(process.wait(timeout=8), 0)
+                self.assertIn("usbipadm: detach 1-2: usbip detach failed", log.read_text())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_shutdown_waits_for_new_port_to_appear(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "defer_port").touch()
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        log = self.root / "log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=stream)
+            try:
+                self.wait_for(lambda: "usbipadm: attached 127.0.0.1/1-2 product" in log.read_text())
+                process.terminate()
+                self.wait_for(lambda: sum(c == ["port"] for c in self.calls()) >= 2)
+                (self.root / "ports").write_text(EMPTY_PORTS +
+                    PORT.replace("Port 00:", "Port 01:").format(host="127.0.0.1", port=3240, busid="1-2"))
+                self.assertEqual(process.wait(timeout=8), 0)
+                self.assertEqual([c for c in self.calls() if c[0] == "detach"], [["detach", "--port=01"]])
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_shutdown_port_failure_returns_error(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        log = self.root / "log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=stream)
+            try:
+                self.wait_for(lambda: "usbipadm: attached 127.0.0.1/1-2 product" in log.read_text())
+                (self.root / "port_failure").touch()
+                process.terminate()
+                self.assertNotEqual(process.wait(timeout=8), 0)
+                self.assertIn("shutdown cleanup: usbip port failed", log.read_text())
+                self.assertFalse(any(c[0] == "detach" for c in self.calls()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_shutdown_does_not_detach_reused_port(self):
+        (self.root / "track_attachments").touch()
+        (self.root / "listing").write_text(LISTING.split("      2-1.3:")[0])
+        log = self.root / "log"
+        with log.open("w") as stream:
+            process = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL, stderr=stream)
+            try:
+                self.wait_for(lambda: sum(c == ["port"] for c in self.calls()) >= 2)
+                self.wait_for(lambda: sum(c == ["list", "--remote=127.0.0.1"] for c in self.calls()) >= 2)
+                (self.root / "ports").write_text(EMPTY_PORTS +
+                    PORT.replace("Port 00:", "Port 02:").format(host="127.0.0.1", port=3240, busid="1-2"))
+                process.terminate()
+                self.assertEqual(process.wait(timeout=8), 0)
+                self.assertFalse(any(c[0] == "detach" for c in self.calls()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
 
     @unittest.skipUnless(shutil.which("usbip"), "system usbip utility not installed")
     def test_real_usbip_remote_listing(self):
